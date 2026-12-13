@@ -66,6 +66,15 @@ load_bt_modules() {
   insmod $BT/modules/bluetooth.ko && insmod $BT/modules/btnxpuart.ko &&
     insmod $BT/modules/bnep.ko && insmod $BT/modules/rfcomm.ko
   for _ in $(seq 1 30); do hciconfig hci0 2>/dev/null | grep -q 'UP RUNNING' && break; sleep 0.3; done
+  rm -f "$ST/voicepath"; voice_path_hci
+}
+# NXP vendor command: route SCO voice data to the host (HCI) instead of the PCM pins.
+# Without it mSBC links come up but carry no data. Sent once per controller init; hcitool
+# can wait forever for the reply, hence the timeout (and the attempt is recorded either way,
+# so the synchronous UI never stalls on it twice).
+voice_path_hci() {
+  timeout 3 hcitool -i hci0 cmd 0x3F 0x001D 0x00 >/dev/null 2>&1
+  touch "$ST/voicepath"
 }
 
 ensure_stack() {
@@ -74,9 +83,7 @@ ensure_stack() {
   if [ -z "$(cat /sys/module/bluetooth/taint 2>/dev/null)" ] || ! hciconfig hci0 2>/dev/null | grep -q 'UP RUNNING'; then
     load_bt_modules
   fi
-  # NXP vendor command: route SCO voice data to the host (HCI) instead of the PCM pins.
-  # Without it mSBC links come up but carry no data; it is lost on every controller reset.
-  hcitool -i hci0 cmd 0x3F 0x001D 0x00 >/dev/null 2>&1
+  [ -f "$ST/voicepath" ] || voice_path_hci
   systemctl is-active -q bluetooth || systemctl start bluetooth
   # /etc is a volatile overlay: restore BlueALSA's D-Bus policy after every boot.
   if [ ! -f /etc/dbus-1/system.d/org.bluealsa.conf ]; then
