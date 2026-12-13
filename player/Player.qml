@@ -11,19 +11,22 @@ Rectangle {
 
     readonly property string backend: "/home/root/bt/rmplayer"
     property var st: ({ state: "stopped", index: 0, count: 0, title: "", album: "", position: 0, duration: 0,
-                        shuffle: false, repeat: "off", volume: 0, connected: false, error: "" })
+                        shuffle: false, repeat: "off", volume: 0, connected: false, error: "", rec: -1, lastnote: "" })
     property var tracks: []
-    property string screen: "menu"          // menu | songs | now
+    property var notes: []
+    property string screen: "menu"          // menu | songs | notes | now
+    readonly property var listModel: screen === "notes" ? notes : tracks
     property int menuIndex: 0
     property int songIndex: 0
-    property string wheelMode: "volume"     // on Now Playing: volume | scrub
     property real localPos: 0
+    property real recLocal: 0
     property int scrubTarget: -1
     property int volTarget: -1
     property int pollCount: 0
 
     readonly property int unit: Math.round(Math.min(width, height) / 30)
     readonly property bool active: st.state !== "stopped"
+    readonly property bool recording: st.rec >= 0
 
     CommandExecutor { id: exec }
 
@@ -43,13 +46,15 @@ Rectangle {
             if (j && j.state !== undefined) {
                 st = j;
                 localPos = j.position;
+                recLocal = j.rec;
             }
         } catch (e) {
             console.log("[rmplayer] bad reply:", out);
         }
     }
     function loadTracks() {
-        try { tracks = JSON.parse(run(["list"])); } catch (e) { tracks = []; }
+        try { tracks = JSON.parse(run(["list", "songs"])); } catch (e) { tracks = []; }
+        try { notes = JSON.parse(run(["list", "notes"])); } catch (e) { notes = []; }
     }
     function openPlayer() {
         exec.executeCommand("/bin/sh", ["-c", backend + " init >/dev/null 2>&1 &"]);
@@ -58,7 +63,6 @@ Rectangle {
         screen = active ? "now" : "menu";
         menuIndex = 0;
         songIndex = st.index;
-        wheelMode = "volume";
     }
     onVisibleChanged: if (visible) openPlayer()
 
@@ -73,10 +77,11 @@ Rectangle {
         const items = [];
         if (active) items.push({ key: "now", label: "Now Playing", arrow: true });
         items.push({ key: "songs", label: "Songs", arrow: true });
+        items.push({ key: "notes", label: "Voice Notes", value: notes.length > 0 ? String(notes.length) + "  \u203A" : "\u203A" });
         items.push({ key: "shuffleSongs", label: "Shuffle Songs", arrow: false });
         items.push({ key: "shuffle", label: "Shuffle", value: st.shuffle ? "Songs" : "Off" });
         items.push({ key: "repeat", label: "Repeat", value: st.repeat === "all" ? "All" : st.repeat === "one" ? "One" : "Off" });
-        items.push({ key: "airpods", label: "AirPods", value: st.connected ? "Connected" : "Connect" });
+        items.push({ key: "airpods", label: "Headphones", value: st.connected ? "Connected" : "Connect" });
         items.push({ key: "close", label: "Close Music", arrow: false });
         return items;
     }
@@ -85,10 +90,11 @@ Rectangle {
         if (!it) return;
         switch (it.key) {
         case "now": screen = "now"; break;
-        case "songs": songIndex = st.index; screen = "songs"; break;
+        case "songs": songIndex = st.lib === "songs" ? st.index : 0; screen = "songs"; break;
+        case "notes": songIndex = st.lib === "notes" ? st.index : 0; screen = "notes"; break;
         case "shuffleSongs":
             if (!st.shuffle) cmd(["shuffle"]);
-            cmd(["play", String(Math.floor(Math.random() * Math.max(1, tracks.length)))]);
+            cmd(["play", String(Math.floor(Math.random() * Math.max(1, tracks.length))), "0", "songs"]);
             screen = "now"; break;
         case "shuffle": cmd(["shuffle"]); break;
         case "repeat": cmd(["repeat"]); break;
@@ -100,12 +106,19 @@ Rectangle {
     // ---- click wheel actions ----------------------------------------------
     function pressMenu() {
         if (screen === "menu") requestClose();
-        else { screen = "menu"; wheelMode = "volume"; }
+        else screen = "menu";
     }
     function pressCenter() {
         if (screen === "menu") activateMenu(menuIndex);
-        else if (screen === "songs") { cmd(["play", String(songIndex)]); screen = "now"; wheelMode = "volume"; }
-        else wheelMode = (wheelMode === "volume") ? "scrub" : "volume";
+        else if (screen === "songs" || screen === "notes") { cmd(["play", String(songIndex), "0", screen]); screen = "now"; }
+        else toggleRecording();
+    }
+    // Voice note from the headphone mic: first press pauses music and records,
+    // second press saves the note into the song list and resumes.
+    function toggleRecording() {
+        const was = recording;
+        cmd(["rec"]);
+        if (was && !recording) loadTracks();
     }
     function pressPlay() { cmd(["toggle"]); }
     function pressNext() { cmd(["next"]); songIndex = st.index; }
@@ -113,25 +126,18 @@ Rectangle {
     function wheelTick(d) {
         if (screen === "menu") {
             menuIndex = Math.max(0, Math.min(menuItems().length - 1, menuIndex + d));
-        } else if (screen === "songs") {
-            songIndex = Math.max(0, Math.min(tracks.length - 1, songIndex + d));
+        } else if (screen === "songs" || screen === "notes") {
+            songIndex = Math.max(0, Math.min(listModel.length - 1, songIndex + d));
             songList.positionViewAtIndex(songIndex, ListView.Contain);
-        } else if (wheelMode === "volume") {
+        } else {
             volTarget = Math.max(0, Math.min(127, (volTarget < 0 ? st.volume : volTarget) + d * 4));
             volDebounce.restart();
-        } else {
-            scrubTarget = Math.max(0, Math.min(st.duration - 1, (scrubTarget < 0 ? localPos : scrubTarget) + d * 5));
-            scrubDebounce.restart();
         }
     }
 
     Timer {
         id: volDebounce; interval: 250
         onTriggered: { cmd(["vol", String(volTarget)]); volTarget = -1; }
-    }
-    Timer {
-        id: scrubDebounce; interval: 700
-        onTriggered: { cmd(["seek", String(scrubTarget)]); scrubTarget = -1; }
     }
     Timer {
         id: seekHold; interval: 500; repeat: true
@@ -143,6 +149,7 @@ Rectangle {
         interval: 1000; repeat: true; running: player.visible
         onTriggered: {
             if (st.state === "playing") localPos += 1;
+            if (recording) recLocal += 1;
             pollCount++;
             if (pollCount % 5 === 0 || (st.state === "playing" && localPos > st.duration)) cmd(["status"]);
         }
@@ -156,7 +163,7 @@ Rectangle {
         color: "white"
         Text {
             anchors.centerIn: parent
-            text: screen === "menu" ? "Music" : screen === "songs" ? "Songs" : "Now Playing"
+            text: screen === "menu" ? "Music" : screen === "songs" ? "Songs" : screen === "notes" ? "Voice Notes" : "Now Playing"
             font.pixelSize: unit * 1.3; font.bold: true; color: "black"
         }
         Text {
@@ -211,8 +218,8 @@ Rectangle {
         ListView {
             id: songList
             anchors.fill: parent
-            visible: screen === "songs"
-            model: player.tracks
+            visible: screen === "songs" || screen === "notes"
+            model: player.listModel
             boundsBehavior: Flickable.StopAtBounds
             delegate: Rectangle {
                 required property var modelData
@@ -221,7 +228,7 @@ Rectangle {
                 color: index === songIndex ? "black" : "white"
                 Text {
                     anchors { left: parent.left; leftMargin: unit; right: dur.left; rightMargin: unit; verticalCenter: parent.verticalCenter }
-                    text: (index === st.index && active ? "\u25B6 " : "") + modelData.title
+                    text: (index === st.index && active && st.lib === screen ? "\u25B6 " : "") + modelData.title
                     elide: Text.ElideRight
                     font.pixelSize: unit * 1.0; color: index === songIndex ? "white" : "black"
                 }
@@ -233,7 +240,7 @@ Rectangle {
                 }
                 MouseArea {
                     anchors.fill: parent
-                    onClicked: { songIndex = index; cmd(["play", String(index)]); screen = "now"; wheelMode = "volume"; }
+                    onClicked: { songIndex = index; cmd(["play", String(index), "0", screen]); screen = "now"; }
                 }
             }
         }
@@ -265,25 +272,39 @@ Rectangle {
                 }
                 Text {
                     width: parent.width
+                    visible: recording
+                    text: "\u25A0 REC  " + fmt(recLocal)
+                    horizontalAlignment: Text.AlignHCenter
+                    font.pixelSize: unit * 1.6; font.bold: true; color: "#c8102e"
+                }
+                Text {
+                    width: parent.width
+                    visible: !recording && st.lastnote !== ""
+                    text: "Saved \u201c" + st.lastnote + "\u201d to Voice Notes"
+                    wrapMode: Text.WordWrap; horizontalAlignment: Text.AlignHCenter
+                    font.pixelSize: unit * 0.85; color: "black"
+                }
+                Text {
+                    width: parent.width
                     visible: st.error !== "" || !st.connected
-                    text: st.error !== "" ? st.error : "AirPods not connected - open the case near the tablet"
+                    text: st.error !== "" ? st.error : "Headphones not connected - turn them on near the tablet"
                     wrapMode: Text.WordWrap; horizontalAlignment: Text.AlignHCenter
                     font.pixelSize: unit * 0.85; font.italic: true; color: "black"
                 }
             }
 
-            // Progress (scrub) or volume bar, iPod style; tap or drag the bar to seek.
+            // Volume and progress bars, iPod style; tap or drag the progress bar to seek.
             Column {
                 anchors { left: parent.left; right: parent.right; bottom: parent.bottom; margins: unit * 1.2 }
                 spacing: unit * 0.4
                 Text {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: wheelMode === "scrub" ? "Scrubbing - turn the wheel" : "Volume " + Math.round((volTarget < 0 ? st.volume : volTarget) * 100 / 127) + "%"
+                    text: recording ? "Recording - press the centre button to save"
+                                    : "Volume " + Math.round((volTarget < 0 ? st.volume : volTarget) * 100 / 127) + "%   \u00b7   centre button: voice note"
                     font.pixelSize: unit * 0.85; color: "black"
                 }
                 Rectangle {
                     id: volBar
-                    visible: wheelMode === "volume"
                     width: parent.width; height: unit * 0.9; color: "white"; border.color: "black"; border.width: 2
                     Rectangle {
                         anchors { left: parent.left; top: parent.top; bottom: parent.bottom; margins: 3 }
@@ -302,12 +323,6 @@ Rectangle {
                         anchors { left: parent.left; top: parent.top; bottom: parent.bottom; margins: 3 }
                         width: st.duration > 0 ? (parent.width - 6) * Math.min(1, progBar.shown / st.duration) : 0
                         color: "black"
-                    }
-                    Rectangle {   // scrub diamond
-                        visible: wheelMode === "scrub"
-                        width: unit * 1.1; height: width; rotation: 45; color: "white"; border.color: "black"; border.width: 2
-                        x: st.duration > 0 ? (parent.width - width) * Math.min(1, progBar.shown / st.duration) : 0
-                        anchors.verticalCenter: parent.verticalCenter
                     }
                     MouseArea {
                         anchors.fill: parent
@@ -401,6 +416,13 @@ Rectangle {
                 anchors.centerIn: parent
                 width: clickWheel.width * 0.38; height: width; radius: width / 2
                 color: centerTap.pressed ? "black" : "white"; border.color: "black"; border.width: 3
+                Rectangle {   // record dot: shown on Now Playing, red while recording
+                    anchors.centerIn: parent
+                    visible: screen === "now"
+                    width: parent.width * (recording ? 0.26 : 0.3); height: width
+                    radius: recording ? 0 : width / 2   // square while recording, like a stop button
+                    color: recording ? "#c8102e" : "black"
+                }
                 MouseArea { id: centerTap; anchors.fill: parent; onClicked: player.pressCenter() }
             }
         }

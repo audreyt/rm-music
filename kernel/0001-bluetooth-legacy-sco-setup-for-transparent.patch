@@ -1,0 +1,16 @@
+--- a/net/bluetooth/hci_conn.c
++++ b/net/bluetooth/hci_conn.c
+@@ -462,7 +462,12 @@ bool hci_setup_sync(struct hci_conn *conn, __u16 handle)
+ 	int result;
+ 	struct conn_handle_t *conn_handle;
+ 
+-	if (enhanced_sync_conn_capable(conn->hdev)) {
++	/* NXP IW61x firmware rejects Enhanced Setup Synchronous Connection with
++	 * transparent coding formats (Invalid HCI Command Parameters), so
++	 * transparent air mode (mSBC) uses the legacy command instead.
++	 */
++	if (enhanced_sync_conn_capable(conn->hdev) &&
++	    (conn->setting & SCO_AIRMODE_MASK) != SCO_AIRMODE_TRANSP) {
+ 		conn_handle = kzalloc(sizeof(*conn_handle), GFP_KERNEL);
+ 
+ 		if (!conn_handle)

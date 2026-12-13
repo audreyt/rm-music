@@ -29,15 +29,25 @@ if [ -z "$DEV" ]; then
   done
 fi
 PCM=/org/bluealsa/hci0/dev_${DEV//:/_}/a2dpsrc/sink
+MIC=/org/bluealsa/hci0/dev_${DEV//:/_}/hfpag/source
+SPK=/org/bluealsa/hci0/dev_${DEV//:/_}/hfpag/sink
+MICCONF=$BT/mic-${DEV//:/_}.conf
+A2DP_UUID=0000110b-0000-1000-8000-00805f9b34fb
 
 now() { awk '{print $1}' /proc/uptime; }
 get() { cat "$ST/$1" 2>/dev/null || echo "$2"; }
 put() { echo "$2" > "$ST/$1"; }
-tracks() { ls "$MUSIC" 2>/dev/null | grep '\.pcm$' | sort; }
+# Two libraries: songs ($MUSIC, by name) and voice notes ($NOTES, newest first).
+NOTES="$MUSIC/Voice Notes"
+libdir() { if [ "${1:-$(get lib songs)}" = notes ]; then echo "$NOTES"; else echo "$MUSIC"; fi; }
+tracks() {
+  if [ "${1:-$(get lib songs)}" = notes ]; then ls "$NOTES" 2>/dev/null | grep '\.pcm$' | sort -r
+  else ls "$MUSIC" 2>/dev/null | grep '\.pcm$' | sort; fi
+}
 count() { tracks | wc -l; }
 track() { tracks | sed -n "$(($1 + 1))p"; }
 jstr() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
-dur() { local f="$MUSIC/$(track "$1")"; [ -f "$f" ] && echo $(( $(stat -c %s "$f") / BPS )) || echo 0; }
+dur() { local f; f="$(libdir)/$(track "$1")"; [ -f "$f" ] && echo $(( $(stat -c %s "$f") / BPS )) || echo 0; }
 alive() { local p; p=$(get "$1" ""); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 
 # Map between play order position and track index (shuffle-aware).
@@ -45,8 +55,28 @@ order() { if [ "$(get shuffle 0)" = 1 ] && [ -f "$ST/order" ]; then cat "$ST/ord
 pos_of() { order | grep -n -x "$1" | cut -d: -f1 | head -n 1; }
 at_pos() { order | sed -n "${1}p"; }
 
+wake() { echo rmplayer > /sys/power/wake_lock 2>/dev/null; }
+unwake() { echo rmplayer > /sys/power/wake_unlock 2>/dev/null; }
+
+# Bluetooth modules built from reMarkable's kernel source (see kernel/): adds RFCOMM (needed for
+# the Hands-Free profile, i.e. the headphone mic) and legacy SCO setup for mSBC on the NXP IW61x.
+load_bt_modules() {
+  systemctl stop bluealsa bluetooth 2>/dev/null
+  rmmod rfcomm bnep btnxpuart bluetooth 2>/dev/null
+  insmod $BT/modules/bluetooth.ko && insmod $BT/modules/btnxpuart.ko &&
+    insmod $BT/modules/bnep.ko && insmod $BT/modules/rfcomm.ko
+  for _ in $(seq 1 30); do hciconfig hci0 2>/dev/null | grep -q 'UP RUNNING' && break; sleep 0.3; done
+}
+
 ensure_stack() {
-  [ -d /sys/class/bluetooth/hci0 ] || { modprobe btnxpuart; sleep 4; }
+  # Stock modules are signed (empty taint); ours taint the kernel. A controller left down
+  # (firmware lost in deep sleep) also needs a reload.
+  if [ -z "$(cat /sys/module/bluetooth/taint 2>/dev/null)" ] || ! hciconfig hci0 2>/dev/null | grep -q 'UP RUNNING'; then
+    load_bt_modules
+  fi
+  # NXP vendor command: route SCO voice data to the host (HCI) instead of the PCM pins.
+  # Without it mSBC links come up but carry no data; it is lost on every controller reset.
+  hcitool -i hci0 cmd 0x3F 0x001D 0x00 >/dev/null 2>&1
   systemctl is-active -q bluetooth || systemctl start bluetooth
   # /etc is a volatile overlay: restore BlueALSA's D-Bus policy after every boot.
   if [ ! -f /etc/dbus-1/system.d/org.bluealsa.conf ]; then
@@ -56,7 +86,7 @@ ensure_stack() {
   if ! systemctl is-active -q bluealsa; then
     mkdir -p $BT/var/lib/bluealsa
     systemctl reset-failed bluealsa 2>/dev/null
-    systemd-run -q --unit=bluealsa -E LD_LIBRARY_PATH=$BT/lib $BT/bin/bluealsad -p a2dp-source -c aac --keep-alive=10 -S
+    systemd-run -q --unit=bluealsa -E LD_LIBRARY_PATH=$BT/lib $BT/bin/bluealsad -p a2dp-source -p hfp-ag -c aac -S
     sleep 2
   fi
 }
@@ -74,7 +104,7 @@ ensure_sink() {
   alive sinkpid && return 0
   release_sink
   ensure_stack
-  ensure_conn || { put error "AirPods not connected"; return 1; }
+  ensure_conn || { put error "Headphones not connected"; return 1; }
   # Prefer AAC when offered; select it before the stream opens (switching mid-stream restarts it).
   if $BT/bin/bluealsactl info $PCM 2>/dev/null | grep -q '^Available codecs:.*AAC' &&
      ! $BT/bin/bluealsactl info $PCM 2>/dev/null | grep -q '^Selected codec: AAC'; then
@@ -109,17 +139,17 @@ loop() {
   local idx=$1 sec=$2 n p f
   n=$(count)
   while :; do
-    f="$MUSIC/$(track "$idx")"
+    f="$(libdir)/$(track "$idx")"
     put idx "$idx"; put base "$sec"; put t0 "$(now)"
     dd if="$f" bs=$CHUNK skip=$((sec * BPS / CHUNK)) 2>/dev/null > "$FIFO"
     if ! alive sinkpid; then   # stream dropped (AirPods gone): keep our place, stop
-      put base "$(position)"; put mode paused; put error "AirPods disconnected"; exit 1
+      put base "$(position)"; put mode paused; put error "Headphones disconnected"; unwake; exit 1
     fi
     sec=0
     [ "$(get repeat off)" = one ] && continue
     p=$(( $(pos_of "$idx") + 1 ))
     if [ "$p" -gt "$n" ]; then
-      [ "$(get repeat off)" = all ] || { put idx 0; put base 0; put mode stopped; exec "$0" _silence; }
+      [ "$(get repeat off)" = all ] || { put idx 0; put base 0; put mode stopped; unwake; exec "$0" _silence; }
       p=1
     fi
     idx=$(at_pos "$p")
@@ -134,14 +164,80 @@ silence() {
 }
 
 start() { # start <idx> <sec>
+  [ "$(get recording 0)" = 1 ] && { put rec_resume 0; rec_stop; }
   ensure_sink || return 1
   stop_writer
   put idx "$1"; put base "${2:-0}"; put t0 "$(now)"; put mode playing
+  wake
   spawn _loop "$1" "${2:-0}"
 }
 pause() {
   put base "$(position)"; put mode paused
   stop_writer; alive sinkpid && spawn _silence
+  unwake
+}
+
+# ---- voice notes from the headphone mic (HFP) ----------------------------------
+# AirPods refuse the SCO (mic) link while their A2DP stream is up and are slow to suspend it,
+# so for them the A2DP profile is disconnected while recording. Other headsets (B&W Px8) drop
+# the whole connection when a profile is disconnected, so that is only a fallback, and the
+# method that worked is remembered per device in $MICCONF.
+profile() {
+  dbus-send --system --print-reply --dest=org.bluez /org/bluez/hci0/dev_${DEV//:/_} \
+    org.bluez.Device1.$1 string:$A2DP_UUID >/dev/null 2>&1
+}
+rec_start() {
+  ensure_stack
+  ensure_conn || { put error "Headphones not connected"; return 1; }
+  $BT/bin/bluealsactl info $MIC >/dev/null 2>&1 || { put error "Microphone unavailable"; return 1; }
+  if [ "$(get mode stopped)" = playing ]; then
+    put rec_resume 1; put base "$(position)"; put mode paused
+  else
+    put rec_resume 0
+  fi
+  stop_writer; release_sink
+  put a2dp_off 0
+  grep -q '^a2dp_off=1' "$MICCONF" 2>/dev/null && { profile DisconnectProfile; put a2dp_off 1; }
+  rm -f "$ST/rec.raw"; put rec_t0 "$(now)"; put recording 1; put error ""; put lastnote ""
+  wake
+  setsid "$0" _rec >/dev/null 2>&1 </dev/null &
+  put recpid $!
+}
+recorder() {
+  local a
+  for a in 1 2 3; do
+    if [ $a = 3 ] && [ "$(get a2dp_off 0)" = 0 ]; then profile DisconnectProfile; put a2dp_off 1; sleep 0.5; fi
+    # Silence to the earpiece as well: some headsets keep the uplink idle without downlink audio.
+    dd if=/dev/zero bs=640 2>/dev/null | $BT/bin/bluealsactl open $SPK >/dev/null 2>&1 &
+    $BT/bin/bluealsactl open $MIC > "$ST/rec.raw" 2>/dev/null
+    kill $! 2>/dev/null
+    [ -s "$ST/rec.raw" ] && return 0
+    sleep 0.5
+  done
+  put error "Microphone link failed"
+}
+rec_stop() {
+  local p rate name
+  p=$(get recpid ""); [ -n "$p" ] && kill -TERM -- "-$p" 2>/dev/null
+  rm -f "$ST/recpid"; put recording 0
+  rate=$($BT/bin/bluealsactl info $MIC 2>/dev/null | awk '/^Rate:/{print $2}')
+  [ "${rate:-0}" -gt 0 ] || rate=8000
+  if [ "$(stat -c %s "$ST/rec.raw" 2>/dev/null || echo 0)" -gt $((rate * 2)) ]; then
+    [ "$(get a2dp_off 0)" = 1 ] && echo "a2dp_off=1" > "$MICCONF"
+    name="Voice note $(date '+%Y-%m-%d %H%M%S')"
+    mkdir -p "$NOTES"
+    $BT/bin/voiceconv "$rate" < "$ST/rec.raw" > "$NOTES/$name.pcm" && put lastnote "$name"
+  fi
+  if [ "$(get a2dp_off 0)" = 1 ]; then
+    profile ConnectProfile; put a2dp_off 0
+    for _ in $(seq 1 20); do $BT/bin/bluealsactl info $PCM >/dev/null 2>&1 && break; sleep 0.25; done
+  fi
+  unwake
+  [ "$(get rec_resume 0)" = 1 ] && { put rec_resume 0; start "$(get idx 0)" "$(get base 0)"; }
+}
+rec_seconds() {
+  [ "$(get recording 0)" = 1 ] || { printf -- -1; return; }
+  awk -v t0="$(get rec_t0 "$(now)")" -v n="$(now)" 'BEGIN{printf "%d", n-t0}'
 }
 
 position() {
@@ -157,26 +253,33 @@ status() {
   idx=$(get idx 0)
   vol=$(getvol)
   connected && c=true || c=false
-  printf '{"state":"%s","index":%d,"count":%d,"title":%s,"album":%s,"position":%d,"duration":%d,"shuffle":%s,"repeat":"%s","volume":%d,"connected":%s,"error":%s}\n' \
-    "$(get mode stopped)" "$idx" "$(count)" "$(jstr "$(track "$idx" | sed 's/\.pcm$//; s/^[0-9]* //')")" "$(jstr "$(cat "$MUSIC/album.txt" 2>/dev/null)")" \
+  printf '{"state":"%s","lib":"%s","index":%d,"count":%d,"title":%s,"album":%s,"position":%d,"duration":%d,"shuffle":%s,"repeat":"%s","volume":%d,"connected":%s,"error":%s,"rec":%d,"lastnote":%s}\n' \
+    "$(get mode stopped)" "$(get lib songs)" "$idx" "$(count)" "$(jstr "$(track "$idx" | sed 's/\.pcm$//; s/^[0-9]* //')")" \
+    "$(jstr "$(if [ "$(get lib songs)" = notes ]; then echo 'Voice Notes'; else cat "$MUSIC/album.txt" 2>/dev/null; fi)")" \
     "$(position)" "$(dur "$idx")" \
-    "$([ "$(get shuffle 0)" = 1 ] && echo true || echo false)" "$(get repeat off)" "${vol:-0}" "$c" "$(jstr "$(get error "")")"
+    "$([ "$(get shuffle 0)" = 1 ] && echo true || echo false)" "$(get repeat off)" "${vol:-0}" "$c" "$(jstr "$(get error "")")" \
+    "$(rec_seconds)" "$(jstr "$(get lastnote "")")"
 }
 
 case "$1" in
   _loop) loop "$2" "$3" ;;
   _silence) silence ;;
+  _rec) recorder ;;
+  rec) if [ "$(get recording 0)" = 1 ]; then rec_stop; else rec_start; fi; status ;;
   init) ensure_stack; ensure_conn; status ;;
-  list)
+  list) # list [songs|notes]
+    lib=${2:-songs}; d=$(libdir "$lib")
     printf '['; i=0
-    tracks | while IFS= read -r t; do
+    tracks "$lib" | while IFS= read -r t; do
       [ $i -gt 0 ] && printf ','
-      printf '{"index":%d,"title":%s,"duration":%d}' $i "$(jstr "$(echo "$t" | sed 's/\.pcm$//; s/^[0-9]* //')")" $(( $(stat -c %s "$MUSIC/$t") / BPS ))
+      printf '{"index":%d,"title":%s,"duration":%d}' $i "$(jstr "$(echo "$t" | sed 's/\.pcm$//; s/^[0-9]* //')")" $(( $(stat -c %s "$d/$t") / BPS ))
       i=$((i + 1))
     done
     printf ']\n' ;;
   status) status ;;
-  play) start "${2:-$(get idx 0)}" "${3:-0}"; status ;;
+  play) # play [index] [seconds] [songs|notes]
+    if [ -n "$4" ] && [ "$4" != "$(get lib songs)" ]; then put lib "$4"; put shuffle 0; rm -f "$ST/order"; fi
+    start "${2:-$(get idx 0)}" "${3:-0}"; status ;;
   toggle)
     case "$(get mode stopped)" in
       playing) pause ;;
@@ -199,7 +302,7 @@ case "$1" in
     d=$(dur "$(get idx 0)"); [ "$s" -lt 0 ] && s=0; [ "$s" -ge "$d" ] && s=$((d - 1))
     if [ "$(get mode stopped)" = playing ]; then start "$(get idx 0)" "$s"; else put base "$s"; put mode paused; fi
     status ;;
-  stop) stop_writer; release_sink; put mode stopped; status ;;
+  stop) stop_writer; release_sink; put mode stopped; unwake; status ;;
   vol) # vol <0-127> | vol up | vol down
     cur=$(getvol); cur=${cur:-64}
     case "$2" in up) v=$((cur + 8)) ;; down) v=$((cur - 8)) ;; *) v=$2 ;; esac
@@ -214,5 +317,5 @@ case "$1" in
     fi
     status ;;
   repeat) case "$(get repeat off)" in off) put repeat all ;; all) put repeat one ;; *) put repeat off ;; esac; status ;;
-  *) echo '{"error":"usage: rmplayer init|list|status|play [i] [s]|toggle|next|prev|seek s|+s|-s|stop|vol n|up|down|shuffle|repeat"}' ;;
+  *) echo '{"error":"usage: rmplayer init|list|status|play [i] [s]|toggle|next|prev|seek s|+s|-s|stop|vol n|up|down|shuffle|repeat|rec"}' ;;
 esac
