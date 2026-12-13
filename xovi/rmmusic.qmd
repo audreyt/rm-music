@@ -1,0 +1,52 @@
+; rmmusic: adds a "Music" entry under "Import files" in the My Files sidebar,
+; opening a full-screen player loaded from /home/root/bt/Player.qml.
+
+AFFECT /qml/device/view/navigator/Navigator.qml
+    TRAVERSE FocusScope
+        LOCATE BEFORE Loader#searchLoader
+        INSERT {
+            property alias rmMusicView: _rmMusicView
+        }
+
+        LOCATE AFTER Loader#searchLoader
+        INSERT {
+            Loader {
+                id: _rmMusicView
+                anchors.fill: parent
+                visible: false
+                active: true
+                z: 1000
+                source: "file:///home/root/bt/Player.qml"
+            }
+
+            Connections {
+                target: _rmMusicView.item
+
+                function onRequestClose() {
+                    _rmMusicView.visible = false;
+                }
+            }
+        }
+    END TRAVERSE
+END AFFECT
+
+AFFECT /qml/device/view/navigator/Sidebar.qml
+    TRAVERSE FocusScope > ColumnLayout#filterColumn
+        LOCATE AFTER ArkControls.SidebarFoldout#integrationsFoldout
+        INSERT {
+            ArkControls.SidebarItem {
+                id: openRmMusic
+                objectName: "openRmMusic"
+                text: "Music"
+                iconSource: "qrc:/rmmusic/icons/music"
+                enabled: true
+                onClicked: {
+                    root.toggle();
+                    navigator.rmMusicView.visible = true;
+                }
+                Layout.preferredHeight: Common.Values.navigatorSidebarItemHeight
+                Layout.preferredWidth: parent.width
+            }
+        }
+    END TRAVERSE
+END AFFECT

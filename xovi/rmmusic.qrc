@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/rmmusic/">
+    <file alias="icons/music">icons/music.svg</file>
+  </qresource>
+</RCC>

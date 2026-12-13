@@ -1,0 +1,218 @@
+#!/bin/bash
+# rmplayer - minimal Bluetooth music player backend for reMarkable (BlueALSA).
+# Every command returns quickly and prints one JSON object (or array for `list`).
+# Tracks: raw PCM, S16_LE, 48 kHz, stereo, in $MUSIC (sorted by name).
+#
+# The A2DP stream is never stopped between tracks: AirPods refuse to restart a
+# stream right after it was suspended (bluetoothd: "a2dp_resume() avdtp_start
+# failed"). One persistent `bluealsactl open` (the sink) reads a FIFO; a writer
+# feeds it track audio, or silence while paused, in 4096-byte (PIPE_BUF, atomic)
+# chunks, so killing a writer never leaves a partial audio frame in the pipe.
+# After IDLE seconds of silence the sink is released.
+
+BT=/home/root/bt
+MUSIC=/home/root/music
+ST=/tmp/rmplayer
+FIFO=$ST/fifo
+CONF=$BT/rmplayer.conf   # optional: DEV=AA:BB:CC:DD:EE:FF (headphones address)
+BPS=192000 # bytes per second: 48000 Hz * 2 ch * 2 bytes
+CHUNK=4096
+IDLE=600
+export LD_LIBRARY_PATH=$BT/lib
+mkdir -p "$ST"
+
+# Headphones: from $CONF, else the first paired device offering an Audio Sink (then cached).
+[ -f "$CONF" ] && . "$CONF"
+if [ -z "$DEV" ]; then
+  for d in $(bluetoothctl devices Paired 2>/dev/null | awk '{print $2}'); do
+    bluetoothctl info "$d" | grep -q 'Audio Sink' && { DEV=$d; echo "DEV=$d" > "$CONF"; break; }
+  done
+fi
+PCM=/org/bluealsa/hci0/dev_${DEV//:/_}/a2dpsrc/sink
+
+now() { awk '{print $1}' /proc/uptime; }
+get() { cat "$ST/$1" 2>/dev/null || echo "$2"; }
+put() { echo "$2" > "$ST/$1"; }
+tracks() { ls "$MUSIC" 2>/dev/null | grep '\.pcm$' | sort; }
+count() { tracks | wc -l; }
+track() { tracks | sed -n "$(($1 + 1))p"; }
+jstr() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
+dur() { local f="$MUSIC/$(track "$1")"; [ -f "$f" ] && echo $(( $(stat -c %s "$f") / BPS )) || echo 0; }
+alive() { local p; p=$(get "$1" ""); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+
+# Map between play order position and track index (shuffle-aware).
+order() { if [ "$(get shuffle 0)" = 1 ] && [ -f "$ST/order" ]; then cat "$ST/order"; else seq 0 $(($(count) - 1)); fi; }
+pos_of() { order | grep -n -x "$1" | cut -d: -f1 | head -n 1; }
+at_pos() { order | sed -n "${1}p"; }
+
+ensure_stack() {
+  [ -d /sys/class/bluetooth/hci0 ] || { modprobe btnxpuart; sleep 4; }
+  systemctl is-active -q bluetooth || systemctl start bluetooth
+  # /etc is a volatile overlay: restore BlueALSA's D-Bus policy after every boot.
+  if [ ! -f /etc/dbus-1/system.d/org.bluealsa.conf ]; then
+    cp $BT/etc/dbus-1/system.d/org.bluealsa.conf /etc/dbus-1/system.d/
+    dbus-send --system --type=method_call --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig
+  fi
+  if ! systemctl is-active -q bluealsa; then
+    mkdir -p $BT/var/lib/bluealsa
+    systemctl reset-failed bluealsa 2>/dev/null
+    systemd-run -q --unit=bluealsa -E LD_LIBRARY_PATH=$BT/lib $BT/bin/bluealsad -p a2dp-source -c aac --keep-alive=10 -S
+    sleep 2
+  fi
+}
+getvol() { $BT/bin/bluealsactl volume $PCM 2>/dev/null | awk '/Volume/{print $2}'; }
+connected() { bluetoothctl info $DEV 2>/dev/null | grep -q 'Connected: yes'; }
+ensure_conn() {
+  connected && $BT/bin/bluealsactl info $PCM >/dev/null 2>&1 && return 0
+  timeout 10 bluetoothctl connect $DEV >/dev/null 2>&1
+  for _ in 1 2 3 4 5 6; do $BT/bin/bluealsactl info $PCM >/dev/null 2>&1 && return 0; sleep 1; done
+  return 1
+}
+
+# ---- sink: one long-lived PCM stream fed through the FIFO --------------------
+ensure_sink() {
+  alive sinkpid && return 0
+  release_sink
+  ensure_stack
+  ensure_conn || { put error "AirPods not connected"; return 1; }
+  # Prefer AAC when offered; select it before the stream opens (switching mid-stream restarts it).
+  if $BT/bin/bluealsactl info $PCM 2>/dev/null | grep -q '^Available codecs:.*AAC' &&
+     ! $BT/bin/bluealsactl info $PCM 2>/dev/null | grep -q '^Selected codec: AAC'; then
+    $BT/bin/bluealsactl codec $PCM AAC >/dev/null 2>&1; sleep 1
+  fi
+  [ -p "$FIFO" ] || { rm -f "$FIFO"; mkfifo "$FIFO"; }
+  # The keeper holds the FIFO open read-write so the sink never sees EOF between writers.
+  setsid sh -c "exec 3<>'$FIFO'; exec sleep 2147483647" >/dev/null 2>&1 </dev/null &
+  put keeppid $!
+  setsid sh -c "exec $BT/bin/bluealsactl open $PCM < '$FIFO'" >/dev/null 2>&1 </dev/null &
+  put sinkpid $!
+  put error ""
+}
+release_sink() {
+  local p
+  for p in sinkpid keeppid; do alive $p && kill "$(get $p)" 2>/dev/null; rm -f "$ST/$p"; done
+}
+
+# ---- writers -------------------------------------------------------------------
+stop_writer() {
+  local p; p=$(get pid "")
+  [ -n "$p" ] && kill -TERM -- "-$p" 2>/dev/null
+  rm -f "$ST/pid"
+}
+spawn() { # spawn <rmplayer subcommand> [args...]: detached writer in its own process group
+  setsid "$0" "$@" >/dev/null 2>&1 </dev/null &
+  put pid $!
+}
+
+# Track writer: plays from index $1 at second $2, following repeat/shuffle.
+loop() {
+  local idx=$1 sec=$2 n p f
+  n=$(count)
+  while :; do
+    f="$MUSIC/$(track "$idx")"
+    put idx "$idx"; put base "$sec"; put t0 "$(now)"
+    dd if="$f" bs=$CHUNK skip=$((sec * BPS / CHUNK)) 2>/dev/null > "$FIFO"
+    if ! alive sinkpid; then   # stream dropped (AirPods gone): keep our place, stop
+      put base "$(position)"; put mode paused; put error "AirPods disconnected"; exit 1
+    fi
+    sec=0
+    [ "$(get repeat off)" = one ] && continue
+    p=$(( $(pos_of "$idx") + 1 ))
+    if [ "$p" -gt "$n" ]; then
+      [ "$(get repeat off)" = all ] || { put idx 0; put base 0; put mode stopped; exec "$0" _silence; }
+      p=1
+    fi
+    idx=$(at_pos "$p")
+  done
+}
+
+# Silence writer: keeps the stream alive while paused/stopped, then releases it.
+silence() {
+  timeout $IDLE dd if=/dev/zero bs=$CHUNK 2>/dev/null > "$FIFO"
+  release_sink; rm -f "$ST/pid"
+  [ "$(get mode stopped)" = paused ] || put mode stopped
+}
+
+start() { # start <idx> <sec>
+  ensure_sink || return 1
+  stop_writer
+  put idx "$1"; put base "${2:-0}"; put t0 "$(now)"; put mode playing
+  spawn _loop "$1" "${2:-0}"
+}
+pause() {
+  put base "$(position)"; put mode paused
+  stop_writer; alive sinkpid && spawn _silence
+}
+
+position() {
+  case "$(get mode stopped)" in
+    playing) awk -v b="$(get base 0)" -v t0="$(get t0 "$(now)")" -v n="$(now)" 'BEGIN{p=b+n-t0; if(p<0)p=0; printf "%d", p}' ;;
+    paused) printf '%d' "$(get base 0)" ;;
+    *) printf 0 ;;
+  esac
+}
+
+status() {
+  local idx vol c
+  idx=$(get idx 0)
+  vol=$(getvol)
+  connected && c=true || c=false
+  printf '{"state":"%s","index":%d,"count":%d,"title":%s,"album":%s,"position":%d,"duration":%d,"shuffle":%s,"repeat":"%s","volume":%d,"connected":%s,"error":%s}\n' \
+    "$(get mode stopped)" "$idx" "$(count)" "$(jstr "$(track "$idx" | sed 's/\.pcm$//; s/^[0-9]* //')")" "$(jstr "$(cat "$MUSIC/album.txt" 2>/dev/null)")" \
+    "$(position)" "$(dur "$idx")" \
+    "$([ "$(get shuffle 0)" = 1 ] && echo true || echo false)" "$(get repeat off)" "${vol:-0}" "$c" "$(jstr "$(get error "")")"
+}
+
+case "$1" in
+  _loop) loop "$2" "$3" ;;
+  _silence) silence ;;
+  init) ensure_stack; ensure_conn; status ;;
+  list)
+    printf '['; i=0
+    tracks | while IFS= read -r t; do
+      [ $i -gt 0 ] && printf ','
+      printf '{"index":%d,"title":%s,"duration":%d}' $i "$(jstr "$(echo "$t" | sed 's/\.pcm$//; s/^[0-9]* //')")" $(( $(stat -c %s "$MUSIC/$t") / BPS ))
+      i=$((i + 1))
+    done
+    printf ']\n' ;;
+  status) status ;;
+  play) start "${2:-$(get idx 0)}" "${3:-0}"; status ;;
+  toggle)
+    case "$(get mode stopped)" in
+      playing) pause ;;
+      paused) start "$(get idx 0)" "$(get base 0)" ;;
+      *) start "$(get idx 0)" 0 ;;
+    esac
+    status ;;
+  next)
+    p=$(( $(pos_of "$(get idx 0)") + 1 )); [ "$p" -gt "$(count)" ] && p=1
+    start "$(at_pos $p)" 0; status ;;
+  prev)
+    if [ "$(get mode stopped)" != stopped ] && [ "$(position)" -gt 3 ]; then start "$(get idx 0)" 0
+    else p=$(( $(pos_of "$(get idx 0)") - 1 )); [ "$p" -lt 1 ] && p=$(count); start "$(at_pos $p)" 0; fi
+    status ;;
+  seek) # seek <seconds> (absolute) or seek +N / -N (relative)
+    case "$2" in
+      [+-]*) s=$(( $(position) $2 )) ;;
+      *) s=$2 ;;
+    esac
+    d=$(dur "$(get idx 0)"); [ "$s" -lt 0 ] && s=0; [ "$s" -ge "$d" ] && s=$((d - 1))
+    if [ "$(get mode stopped)" = playing ]; then start "$(get idx 0)" "$s"; else put base "$s"; put mode paused; fi
+    status ;;
+  stop) stop_writer; release_sink; put mode stopped; status ;;
+  vol) # vol <0-127> | vol up | vol down
+    cur=$(getvol); cur=${cur:-64}
+    case "$2" in up) v=$((cur + 8)) ;; down) v=$((cur - 8)) ;; *) v=$2 ;; esac
+    [ "$v" -gt 127 ] && v=127; [ "$v" -lt 0 ] && v=0
+    $BT/bin/bluealsactl volume $PCM $v $v >/dev/null 2>&1; status ;;
+  shuffle)
+    if [ "$(get shuffle 0)" = 1 ]; then put shuffle 0
+    else
+      cur=$(get idx 0)
+      { echo "$cur"; seq 0 $(($(count) - 1)) | grep -v -x "$cur" | awk 'BEGIN{srand()}{print rand()"\t"$0}' | sort -n | cut -f2; } > "$ST/order"
+      put shuffle 1
+    fi
+    status ;;
+  repeat) case "$(get repeat off)" in off) put repeat all ;; all) put repeat one ;; *) put repeat off ;; esac; status ;;
+  *) echo '{"error":"usage: rmplayer init|list|status|play [i] [s]|toggle|next|prev|seek s|+s|-s|stop|vol n|up|down|shuffle|repeat"}' ;;
+esac
